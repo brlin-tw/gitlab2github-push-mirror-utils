@@ -81,8 +81,14 @@ Required fine-grained personal access token resource permissions:
 * User:
     + Groups:
         - Namespace
-            * Read: For querying available projects in the namespace.
+            * Read: For determining the kind of the namespace.
+    + Projects:
+        - Project
+            * Read: For querying available projects in a user namespace.
 * Group and project:
+    + Project:
+        - Project
+            * Read: For querying available projects in a group namespace.
     + Project Features:
         - Remote Mirror:
             * Create: For creating a new repository push mirroring configuration.
