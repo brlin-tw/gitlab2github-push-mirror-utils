@@ -94,3 +94,8 @@
 
 # Don't track JSON files for viewing API responses
 *.json
+
+# Don't track program output files
+*.txt
+*.out
+*.log
