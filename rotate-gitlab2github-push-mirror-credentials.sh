@@ -232,23 +232,23 @@ printf \
     "${GITLAB_NAMESPACE}"
 projects=()
 
+curl_opts_gitlab_pagination=(
+    "${curl_opts_gitlab[@]}"
+
+    # Write out the Link HTTP response header after the transfer
+    --write-out '\n\n%header{link}'
+)
+
 case "${namespace_kind}" in
     user)
         for ((page = 1; ; page++)); do
-            curl_opts_gitlab_keyset_pagination=(
-                "${curl_opts_gitlab[@]}"
-
-                # Write out the Link HTTP response header after the transfer
-                --write-out '\n\n%header{link}'
-            )
-
             if test "${page}" -eq 1; then
                 users_projects_url="${GITLAB_API_ENDPOINT}/users/${GITLAB_NAMESPACE}/projects?pagination=keyset&order_by=id&sort=asc&per_page=${PAGINATION_ENTRIES}"
             fi
 
             if ! namespace_projects_raw="$(
                 curl \
-                    "${curl_opts_gitlab_keyset_pagination[@]}" \
+                    "${curl_opts_gitlab_pagination[@]}" \
                     "${users_projects_url}"
                 )"; then
                 printf \
@@ -314,6 +314,7 @@ case "${namespace_kind}" in
             fi
 
             if test -z "${namespace_projects_raw_link}"; then
+                # No next page
                 break
             fi
 
@@ -357,29 +358,29 @@ case "${namespace_kind}" in
         )
         if ! namespace_projects_pages="$(grep "${grep_opts[@]}" <<< "${namespace_projects_pages_raw}")"; then
             printf \
-                'Error: Unable to query the pagination page count of the "%s" namespace projects.\n' \
+                '\nWarning: Unable to query the pagination page count of the "%s" namespace projects.\n' \
                 "${GITLAB_NAMESPACE}" \
                 1>&2
-            exit 2
+            namespace_projects_pages=unknown
         fi
 
-        namespace_projects_pages_digits="${#namespace_projects_pages}"
-        # Prepare spaces to be backspaced during the first loop iteration
-        #      '\([[:digit:]]{digits}/[[:digit:]]{digits}\)'
-        printf " %${namespace_projects_pages_digits}s %${namespace_projects_pages_digits}s " ' ' ' '
-        progress_report_chars="$((namespace_projects_pages_digits * 2 + 3))"
-        for ((page = 1; page <= namespace_projects_pages; page++)); do
-            for ((char = 1; char <= progress_report_chars; char++ )); do
-                printf '\b'
-            done
+        # We should rely on the value of the Link HTTP response header
+        # for the next page
+        next_page_url="${GITLAB_API_ENDPOINT}/groups/${GITLAB_NAMESPACE}/projects?page=1&per_page=${PAGINATION_ENTRIES}"
 
+        for ((page = 1; ; page++)); do
+            # We need to clear this at the end of this loop iteration
             printf \
-                "(%${namespace_projects_pages_digits}s/%${namespace_projects_pages_digits}s)" \
-                "${page}" "${namespace_projects_pages}"
+                -v progress_report \
+                "(%s/%s)" \
+                "${page}" \
+                "${namespace_projects_pages}"
+            printf '%s' "${progress_report}"
+
             if ! namespace_projects_raw="$(
                 curl \
-                    "${curl_opts_gitlab[@]}" \
-                    "${GITLAB_API_ENDPOINT}/groups/${GITLAB_NAMESPACE}/projects?page=${page}&per_page=${PAGINATION_ENTRIES}"
+                    "${curl_opts_gitlab_pagination[@]}" \
+                    "${next_page_url}"
                 )"; then
                 printf \
                     '\nError: Unable to query page "%s" of the list of projects in the "%s" GitLab namespace.\n' \
@@ -389,9 +390,25 @@ case "${namespace_kind}" in
                 exit 2
             fi
 
+            sed_opts=(
+                # Suppress default behavior of printing pattern space each sed cycle
+                -n
+
+                # Only print first line
+                --expression='1p'
+            )
+            if ! namespace_projects_raw_response="$(
+                sed "${sed_opts[@]}" <<<"${namespace_projects_raw}"
+                )"; then
+                printf \
+                    '\nError: Unable to parse out the Groups API raw response from the curl output.\n' \
+                    1>&2
+                exit 2
+            fi
+
             if ! namespace_projects_lines_raw="$(
                 jq --raw-output '.[].path_with_namespace' \
-                    <<<"${namespace_projects_raw}"
+                    <<<"${namespace_projects_raw_response}"
                 )"; then
                 printf \
                     '\nError: Unable to parse out the project paths of page "%s" of the list of projects in the "%s" GitLab namespace.\n' \
@@ -413,6 +430,40 @@ case "${namespace_kind}" in
                 fi
             fi
             projects+=("${namespace_projects_lines[@]}")
+
+            sed_opts=(
+                # Suppress default behavior of printing pattern space each sed cycle
+                -n
+
+                # Only print third line
+                --expression='3p'
+            )
+            if ! namespace_projects_raw_link="$(
+                sed "${sed_opts[@]}" <<<"${namespace_projects_raw}"
+                )"; then
+                printf \
+                    '\nError: Unable to parse out the Link HTTP response header from the curl output.\n' \
+                    1>&2
+                exit 2
+            fi
+
+            grep_opts=(
+                --perl-regexp
+                --only-matching
+                --regexp='[^<>]+(?=>; rel="next")'
+            )
+            if ! next_page_url="$(
+                grep "${grep_opts[@]}" <<<"${namespace_projects_raw_link}"
+                )"; then
+                # No next page
+                break
+            fi
+
+            # Clear progress report string
+            progress_report_chars="${#progress_report}"
+            for ((char = 1; char <= progress_report_chars; char++ )); do
+                printf '\b'
+            done
         done
         printf '\n'
     ;;
