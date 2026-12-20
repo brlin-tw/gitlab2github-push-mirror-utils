@@ -424,7 +424,7 @@ case "${namespace_kind}" in
     ;;
 esac
 
-printf 'Info: Found the following %u projects:\n\n' "${#projects[@]}"
+printf 'Info: Found the following %u GitLab projects:\n\n' "${#projects[@]}"
 
 for project in "${projects[@]}"; do
     printf '* %s\n' "${project}"
