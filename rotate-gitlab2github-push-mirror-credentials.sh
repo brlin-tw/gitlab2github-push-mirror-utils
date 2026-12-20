@@ -352,6 +352,7 @@ case "${namespace_kind}" in
         grep_opts=(
             --perl-regexp
             --regexp='(?<=^x-total-pages: )[[:digit:]]+'
+            --ignore-case
             --only-matching
         )
         if ! namespace_projects_pages="$(grep "${grep_opts[@]}" <<< "${namespace_projects_pages_raw}")"; then
