@@ -9,6 +9,7 @@ GITHUB_NAMESPACE="${GITHUB_NAMESPACE:-"${GITLAB_NAMESPACE}"}"
 GITLAB_API_ENDPOINT="${GITLAB_API_ENDPOINT:-https://gitlab.com/api/v4}"
 GITHUB_API_ENDPOINT="${GITHUB_API_ENDPOINT:-https://api.github.com}"
 PAGINATION_ENTRIES="${PAGINATION_ENTRIES:-100}"
+RATE_LIMIT_MAX_RETRIES="${RATE_LIMIT_MAX_RETRIES:-5}"
 
 printf \
     'Info: Configuring the defensive interpreter behaviors...\n'
@@ -31,14 +32,19 @@ fi
 printf \
     'Info: Checking the existence of the required commands...\n'
 required_commands=(
+    cat
     curl
+    date
 
     # For parsing the curl command's output
     grep
     sed
 
     jq
+    mktemp
     realpath
+    rm
+    sleep
 )
 flag_required_command_check_failed=false
 for command in "${required_commands[@]}"; do
@@ -101,6 +107,236 @@ if ! trap trap_err ERR; then
         1>&2
     exit 1
 fi
+
+parse_rate_limit_headers(){
+    local header_file="${1}"; shift
+
+    if test -z "${header_file}"; then
+        printf \
+            'Error: The header file path must not be empty.\n' \
+            1>&2
+        return 1
+    fi
+
+    local line
+    local http_status_code=''
+    local retry_after=''
+    local ratelimit_remaining=''
+    local ratelimit_reset=''
+    local regex_http_status='^HTTP/[0-9.]+[[:space:]]+([0-9]{3})'
+    local regex_trim='^[[:space:]]*(.*[^[:space:]])[[:space:]]*$'
+
+    while IFS= read -r line || test -n "${line}"; do
+        line="${line%$'\r'}"
+
+        if [[ "${line}" =~ ${regex_http_status} ]]; then
+            http_status_code="${BASH_REMATCH[1]}"
+            retry_after=''
+            ratelimit_remaining=''
+            ratelimit_reset=''
+            continue
+        fi
+
+        if test "${line}" == "${line#*:}"; then
+            continue
+        fi
+
+        local header_name="${line%%:*}"
+        local header_value="${line#*:}"
+        header_name="${header_name,,}"
+
+        if [[ "${header_value}" =~ ${regex_trim} ]]; then
+            header_value="${BASH_REMATCH[1]}"
+        else
+            header_value=''
+        fi
+
+        case "${header_name}" in
+            retry-after)
+                retry_after="${header_value}"
+            ;;
+            x-ratelimit-remaining)
+                ratelimit_remaining="${header_value}"
+            ;;
+            x-ratelimit-reset)
+                ratelimit_reset="${header_value}"
+            ;;
+        esac
+    done < "${header_file}"
+
+    printf \
+        '%s\x1f%s\x1f%s\x1f%s\n' \
+        "${http_status_code}" \
+        "${retry_after}" \
+        "${ratelimit_remaining}" \
+        "${ratelimit_reset}"
+}
+
+calculate_rate_limit_wait_seconds(){
+    local retry_after="${1}"; shift
+    local ratelimit_remaining="${1}"; shift
+    local ratelimit_reset="${1}"; shift
+    local attempt="${1}"; shift
+
+    local wait_seconds=0
+    local regex_digits='^[[:digit:]]+$'
+    local current_epoch
+    local target_epoch
+
+    if test -n "${retry_after}"; then
+        if [[ "${retry_after}" =~ ${regex_digits} ]]; then
+            wait_seconds="${retry_after}"
+        else
+            if target_epoch="$(date -d "${retry_after}" +%s 2>/dev/null)"; then
+                if ! current_epoch="$(date +%s)"; then
+                    return 1
+                fi
+                wait_seconds="$(( target_epoch - current_epoch ))"
+            fi
+        fi
+    elif test "${ratelimit_remaining}" == '0'; then
+        if [[ "${ratelimit_reset}" =~ ${regex_digits} ]]; then
+            if ! current_epoch="$(date +%s)"; then
+                return 1
+            fi
+            wait_seconds="$(( ratelimit_reset - current_epoch + 1 ))"
+        fi
+    fi
+
+    if test "${wait_seconds}" -le 0; then
+        if test -z "${retry_after}"; then
+            if test "${ratelimit_remaining}" != '0'; then
+                wait_seconds="$(( 60 * (2 ** attempt) ))"
+            else
+                wait_seconds=1
+            fi
+        else
+            wait_seconds=1
+        fi
+    fi
+
+    printf '%s\n' "${wait_seconds}"
+}
+
+invoke_curl_with_retry(){
+    if test "${#}" -eq 0; then
+        printf \
+            'Error: No curl arguments were provided.\n' \
+            1>&2
+        return 1
+    fi
+
+    local temp_header_file
+    local temp_stdout_file
+    if ! temp_header_file="$(mktemp)"; then
+        printf \
+            'Error: Unable to create a temporary file for HTTP response headers.\n' \
+            1>&2
+        return 1
+    fi
+    if ! temp_stdout_file="$(mktemp)"; then
+        rm -f "${temp_header_file}"
+        printf \
+            'Error: Unable to create a temporary file for HTTP response output.\n' \
+            1>&2
+        return 1
+    fi
+
+    local attempt=0
+    local curl_exit_status
+    local parsed_headers
+    local http_status_code
+    local retry_after
+    local ratelimit_remaining
+    local ratelimit_reset
+    local is_rate_limited
+    local wait_seconds
+
+    while true; do
+        curl_exit_status=0
+        curl \
+            --dump-header "${temp_header_file}" \
+            "${@}" \
+            > "${temp_stdout_file}" \
+            || curl_exit_status="${?}"
+
+        if test "${curl_exit_status}" -eq 0; then
+            if test -s "${temp_stdout_file}"; then
+                cat "${temp_stdout_file}"
+            fi
+            rm -f "${temp_header_file}" "${temp_stdout_file}"
+            return 0
+        fi
+
+        if ! parsed_headers="$(parse_rate_limit_headers "${temp_header_file}")"; then
+            if test -s "${temp_stdout_file}"; then
+                cat "${temp_stdout_file}"
+            fi
+            rm -f "${temp_header_file}" "${temp_stdout_file}"
+            return "${curl_exit_status}"
+        fi
+
+        IFS=$'\x1f' read -r \
+            http_status_code \
+            retry_after \
+            ratelimit_remaining \
+            ratelimit_reset \
+            <<< "${parsed_headers}"
+
+        is_rate_limited=false
+        if test "${http_status_code}" == '429'; then
+            is_rate_limited=true
+        elif test "${http_status_code}" == '403'; then
+            if test -n "${retry_after}"; then
+                is_rate_limited=true
+            elif test "${ratelimit_remaining}" == '0'; then
+                is_rate_limited=true
+            fi
+        fi
+
+        if test "${is_rate_limited}" == false; then
+            if test -s "${temp_stdout_file}"; then
+                cat "${temp_stdout_file}"
+            fi
+            rm -f "${temp_header_file}" "${temp_stdout_file}"
+            return "${curl_exit_status}"
+        fi
+
+        if test "${attempt}" -ge "${RATE_LIMIT_MAX_RETRIES}"; then
+            printf \
+                'Error: Rate limit retry limit (%s) exceeded (HTTP %s).\n' \
+                "${RATE_LIMIT_MAX_RETRIES}" \
+                "${http_status_code}" \
+                1>&2
+            if test -s "${temp_stdout_file}"; then
+                cat "${temp_stdout_file}"
+            fi
+            rm -f "${temp_header_file}" "${temp_stdout_file}"
+            return "${curl_exit_status}"
+        fi
+
+        if ! wait_seconds="$(
+            calculate_rate_limit_wait_seconds \
+                "${retry_after}" \
+                "${ratelimit_remaining}" \
+                "${ratelimit_reset}" \
+                "${attempt}"
+            )"; then
+            wait_seconds="$(( 60 * (2 ** attempt) ))"
+        fi
+
+        printf \
+            'Warning: Rate limit encountered (HTTP %s). Waiting %s second(s) before retry (%s/%s)...\n' \
+            "${http_status_code}" \
+            "${wait_seconds}" \
+            "$(( attempt + 1 ))" \
+            "${RATE_LIMIT_MAX_RETRIES}" \
+            1>&2
+
+        sleep "${wait_seconds}"
+        attempt="$(( attempt + 1 ))"
+    done
+}
 
 printf \
     'Info: Checking the runtime parameters of the program...\n'
@@ -183,7 +419,7 @@ printf \
     'Info: Determining the type of the "%s" GitLab namespace...\n' \
     "${GITLAB_NAMESPACE}"
 if ! namespace_raw="$(
-    curl \
+    invoke_curl_with_retry \
         "${curl_opts_gitlab[@]}" \
         "${GITLAB_API_ENDPOINT}/namespaces/${GITLAB_NAMESPACE}"
     )"; then
@@ -247,7 +483,7 @@ case "${namespace_kind}" in
             fi
 
             if ! namespace_projects_raw="$(
-                curl \
+                invoke_curl_with_retry \
                     "${curl_opts_gitlab_pagination[@]}" \
                     "${users_projects_url}"
                 )"; then
@@ -338,7 +574,7 @@ case "${namespace_kind}" in
     group)
         # Groups API doesn't support keyset pagination for authenticated users yet, query page count first
         if ! namespace_projects_pages_raw="$(
-                curl \
+                invoke_curl_with_retry \
                     --head \
                     "${curl_opts_gitlab[@]}" \
                     "${GITLAB_API_ENDPOINT}/groups/${GITLAB_NAMESPACE}/projects?per_page=${PAGINATION_ENTRIES}"
@@ -378,7 +614,7 @@ case "${namespace_kind}" in
             printf '%s' "${progress_report}"
 
             if ! namespace_projects_raw="$(
-                curl \
+                invoke_curl_with_retry \
                     "${curl_opts_gitlab_pagination[@]}" \
                     "${next_page_url}"
                 )"; then
@@ -512,7 +748,7 @@ for project in "${projects[@]}"; do
         "${project_name}" \
         "${GITHUB_NAMESPACE}"
     if ! http_status_code="$(
-        curl "${curl_opts_github_response_code_only[@]}" \
+        invoke_curl_with_retry "${curl_opts_github_response_code_only[@]}" \
             "${GITHUB_API_ENDPOINT}/repos/${GITHUB_NAMESPACE}/${project_name}" \
             2>/dev/null \
             || test "${?}" == 22 # Don't --fail on error HTTP status codes
@@ -573,7 +809,7 @@ for project in "${common_projects[@]}"; do
         'Info: Fetching the current push mirror settings of the "%s" project...\n' \
         "${project}"
     if ! project_push_mirrors_raw="$(
-        curl "${curl_opts_gitlab[@]}" \
+        invoke_curl_with_retry "${curl_opts_gitlab[@]}" \
             "${GITLAB_API_ENDPOINT}/projects/${project_id_encoded}/remote_mirrors"
         )"; then
         printf \
@@ -666,7 +902,7 @@ for project in "${common_projects[@]}"; do
                 "${mirror_url}" \
                 "${mirror_id}" \
                 "${project}"
-            if ! curl -X DELETE \
+            if ! invoke_curl_with_retry -X DELETE \
                 "${curl_opts_gitlab[@]}" \
                 "${GITLAB_API_ENDPOINT}/projects/${project_id_encoded}/remote_mirrors/${mirror_id}"; then
                 printf \
@@ -716,7 +952,7 @@ for project in "${common_projects[@]}"; do
         'Info: Adding a new GitHub push mirror setting to the "%s" project...\n' \
         "${project}"
     if ! add_github_project_push_mirrors_raw="$(
-        curl "${curl_opts_gitlab[@]}" \
+        invoke_curl_with_retry "${curl_opts_gitlab[@]}" \
             --request POST \
             --header 'Content-Type: application/json' \
             --data-raw "${payload}" \
