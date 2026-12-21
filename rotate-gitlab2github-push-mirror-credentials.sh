@@ -720,6 +720,36 @@ done
 printf '\n'
 
 common_projects=()
+skipped_repositories_file='skipped-repositories.txt'
+declare -A skipped_repositories=()
+if test -f "${skipped_repositories_file}"; then
+    if ! test -r "${skipped_repositories_file}"; then
+        printf \
+            'Error: Unable to read the skipped repositories file "%s".\n' \
+            "${skipped_repositories_file}" \
+            1>&2
+        exit 1
+    fi
+    printf \
+        'Info: Loading the list of skipped repositories from "%s"...\n' \
+        "${skipped_repositories_file}"
+    # `|| test -n "${line}"` ensures that last line of the file is still
+    # processed even if the last line is not newline-terminated.
+    while IFS= read -r line || test -n "${line}"; do
+        # Strips a trailing carriage return (`\r`), if present, so files
+        # with Windows-style CRLF (`\r\n`) line endings are handled
+        # properly.
+        line="${line%$'\r'}"
+
+        # Skip empty lines
+        if test -z "${line}"; then
+            continue
+        fi
+
+        skipped_repositories["${line}"]=1
+    done < "${skipped_repositories_file}"
+fi
+
 curl_opts_github=(
     "${curl_opts_common[@]}"
     --header 'Accept: application/vnd.github+json'
@@ -733,6 +763,14 @@ curl_opts_github_response_code_only=(
     --write-out '%{http_code}'
 )
 for project in "${projects[@]}"; do
+    if test -n "${skipped_repositories["${project}"]:-}"; then
+        printf \
+            'Info: Skipping the "%s" repository as it is listed in "%s"...\n' \
+            "${project}" \
+            "${skipped_repositories_file}"
+        continue
+    fi
+
     project_name="${project#*/}"
 
     if test "${project_name}" != "${project_name//\//}"; then

@@ -31,6 +31,7 @@ The following prerequisites must be met in order to use this utility:
 ### Usage
 
 1. Set the environment variables documented in the [Environment variables that can change the utility's behaviors](#environment-variables-that-can-change-the-utilitys-behaviors) section.
+1. (Optional) Create a `skipped-repositories.txt` file in the working directory containing a newline-separated list of source repositories (`namespace/project`) to skip.
 1. Run the `rotate-gitlab2github-push-mirror-credentials.sh` script.
 1. Provide the prompted values documented in the [Prompted variables that can change the utility's behaviors](#prompted-variables-that-can-change-the-utilitys-behaviors) section.
 
@@ -120,7 +121,9 @@ It should have the following GitHub fine-grained permissions:
 The following documents the logic of this utility in operation:
 
 1. A list of all GitLab projects in a namespace is queried via GitLab's REST API.
+1. If `skipped-repositories.txt` exists in the working directory, load the newline-separated list of source repositories (`namespace/project`) to skip.
 1. For each GitLab project:
+    1. If the project is listed in `skipped-repositories.txt`, skip it.
     1. Determine the URL of the corresponding GitHub project(repository).
     1. Check whether the GitHub project actually exists.
     1. If the project exists in the specified GitHub namespace, check whether the GitLab project has an repository mirroring configuration against it.
